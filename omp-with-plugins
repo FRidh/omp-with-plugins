@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Install the current worktree's selected marketplace plugins before starting omp."""
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PACKAGED_OMP = None
+GIT = "git"
+NAME = r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,62}[a-zA-Z0-9])?"
+PLUGIN_ID = re.compile(rf"{NAME}@({NAME})")
+MARKETPLACE_LINE = re.compile(rf"  ({NAME})  (\S.*)")
+MANAGEMENT = {
+    "--help", "-h", "--version", "-v", "help", "auth", "auth-broker",
+    "auth-gateway", "completions", "config", "gc", "install", "login", "models",
+    "plugin", "secrets", "session", "setup", "skill", "update", "worktree",
+}
+
+
+def launch_options(args):
+    """Find setup-relevant flags without rewriting the final argv."""
+    cwd, profile = Path.cwd(), None
+    args = iter(args)
+    for arg in args:
+        flag, sep, value = arg.partition("=")
+        if flag in {"--cwd", "--profile"}:
+            if not sep:
+                value = next(args, "")
+            if not value or value.startswith("-"):
+                return None
+            if flag == "--cwd":
+                cwd = Path(value).expanduser().absolute()
+            else:
+                profile = value
+        elif arg in MANAGEMENT or flag == "--alias":
+            return None
+        elif arg == "--" or not arg.startswith("-"):
+            break
+        elif not sep and flag in {
+            "--mode", "--model", "--provider", "--effort", "--thinking", "--models",
+            "--approval-mode", "--preset", "--resume", "--restore", "-r",
+        }:
+            next(args, None)
+    return cwd, profile
+
+
+def marketplace_source(entry, root):
+    source = entry["source"]
+    kind = source["source"]
+    if "ref" in source or ("path" in source and kind != "directory"):
+        raise ValueError("marketplace refs and alternate catalog paths are not supported")
+    if kind == "directory":
+        value = str((root / source["path"]).resolve())
+    elif kind == "github" and re.fullmatch(r"[\w.-]+/[\w.-]+", source["repo"], re.ASCII):
+        value = source["repo"]
+    elif kind in {"url", "git"} and source["url"].startswith(("https://", "http://", "ssh://", "git@")):
+        value = source["url"]
+    else:
+        raise ValueError(f"unsupported marketplace source: {source!r}")
+    if not value.isprintable() or value != value.strip():
+        raise ValueError(f"invalid marketplace source: {value!r}")
+    return value
+
+
+def marketplace_list(output):
+    """Parse the native list, which is not JSON even with --json."""
+    lines = output.strip("\n").splitlines()
+    if lines and lines[0] == "No marketplaces configured":
+        return {}
+    if not lines or lines[0] != "Configured Marketplaces:":
+        raise ValueError(f"unexpected output from omp plugin marketplace list: {output!r}")
+    registered = {}
+    for line in filter(None, lines[1:]):
+        match = MARKETPLACE_LINE.fullmatch(line)
+        if not match:
+            raise ValueError(f"unexpected marketplace entry: {line!r}")
+        name, source = match.groups()
+        registered[name] = source
+    return registered
+
+
+def install_plugins(omp, cwd, profile, root, selected, declared, lock_fd):
+    env = {**os.environ, "NO_COLOR": "1"}
+    env.pop("FORCE_COLOR", None)
+    if profile is not None:
+        env["OMP_PROFILE"] = profile
+
+    def run(*args, capture=False):
+        return subprocess.run(
+            [omp, "plugin", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture else sys.stderr, text=True, check=True,
+            pass_fds=(lock_fd,),
+        ).stdout
+
+    names = dict.fromkeys(selected.values())
+    sources = {name: marketplace_source(declared[name], root) for name in names if name in declared}
+    registered = marketplace_list(run("marketplace", "list", capture=True))
+    registered_names = {name.lower(): name for name in registered}
+    for name in names:
+        existing = registered_names.get(name.lower())
+        if existing is not None and (existing != name or (name in sources and registered[name] != sources[name])):
+            raise ValueError(f"marketplace {name!r} conflicts with registered {existing!r} from {registered[existing]!r}")
+        if existing is None and name not in sources:
+            raise ValueError(f"marketplace {name!r} is not registered or declared in extraKnownMarketplaces")
+
+    # OMP otherwise prefers an existing ancestor .omp, even above this Git root.
+    (root / ".omp").mkdir(exist_ok=True)
+    installed = json.loads(run("list", "--json", capture=True))["marketplace"]
+    existing_ids = {entry["id"] for entry in installed if entry["scope"] == "project"}
+    missing = [plugin for plugin in selected if plugin not in existing_ids]
+    for name in dict.fromkeys(selected[plugin] for plugin in missing):
+        if name not in registered:
+            run("marketplace", "add", sources[name])
+            registered = marketplace_list(run("marketplace", "list", capture=True))
+            if registered.get(name) != sources[name]:
+                raise ValueError(f"marketplace source {sources[name]!r} did not register as {name!r}")
+    if missing:
+        run("install", "--scope", "project", *missing)
+
+
+def setup(omp, args):
+    options = launch_options(args)
+    if options is None:
+        return
+    cwd, profile = options
+    if not cwd.is_dir():
+        return  # Let omp report an invalid --cwd using its normal interface.
+    git = subprocess.run(
+        [GIT, "rev-parse", "--show-toplevel"], cwd=cwd, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, check=False,
+    )
+    if git.returncode != 0:
+        return
+    root = Path(git.stdout.removesuffix("\n"))
+    try:
+        settings = json.loads((root / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    selected = {}
+    for plugin, enabled in settings.get("enabledPlugins", {}).items():
+        if enabled is True:
+            match = PLUGIN_ID.fullmatch(plugin)
+            if not match:
+                raise ValueError(f"expected an enabled plugin in name@marketplace form, got {plugin!r}")
+            selected[plugin] = match[1]
+    if not selected:
+        return
+
+    lock_dir = Path.home() / ".cache" / "omp-with-plugins"
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (lock_dir / "setup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        install_plugins(omp, cwd, profile, root, selected, settings.get("extraKnownMarketplaces", {}), lock.fileno())
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        omp = PACKAGED_OMP or os.environ.get("OMP_BASE") or shutil.which("omp")
+        if not omp or not Path(omp).is_absolute() or os.path.samefile(omp, __file__):
+            raise ValueError("set OMP_BASE to the absolute path of the original omp executable")
+        setup(omp, args)
+        os.execv(omp, [omp, *args])
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        print(f"omp-with-plugins: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
